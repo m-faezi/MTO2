@@ -1,4 +1,5 @@
-use fitsio::{hdu::HduInfo, FitsFile};
+use fitsio_pure::hdu::{parse_fits, HduInfo};
+use fitsio_pure::image::read_image_physical_f32;
 use mto2::background::estimate_background;
 use mto2::maxtree::{build_max_tree, compute_attributes, replace_nan, Connectivity};
 use mto2::morph_background;
@@ -10,17 +11,21 @@ use mto2::statistical_tests::{detect, move_up};
 use std::{collections::HashMap, env, error::Error, process, time::Instant};
 
 fn read_fits(path: &str, hdu_index: usize) -> Result<(Vec<f32>, usize, usize), Box<dyn Error>> {
-    let mut file = FitsFile::open(path)?;
-    let hdu = file.hdu(hdu_index)?;
-    let shape = match &hdu.info {
-        HduInfo::ImageInfo { shape, .. } => shape.clone(),
+    let bytes = std::fs::read(path)?;
+    let fits = parse_fits(&bytes)?;
+    let hdu = fits
+        .get(hdu_index)
+        .ok_or_else(|| format!("HDU {hdu_index} does not exist"))?;
+    let naxes = match &hdu.info {
+        HduInfo::Primary { naxes, .. } | HduInfo::Image { naxes, .. } => naxes,
+        HduInfo::CompressedImage { znaxes, .. } => znaxes,
         _ => return Err(format!("HDU {hdu_index} is not an image").into()),
     };
-    if shape.len() != 2 {
-        return Err(format!("expected 2D image, got {} axes", shape.len()).into());
+    if naxes.len() != 2 {
+        return Err(format!("expected 2D image, got {} axes", naxes.len()).into());
     }
-    let (height, width) = (shape[0], shape[1]);
-    let data: Vec<f32> = hdu.read_image(&mut file)?;
+    let (width, height) = (naxes[0], naxes[1]);
+    let data = read_image_physical_f32(&bytes, hdu)?;
     Ok((data, width, height))
 }
 
