@@ -18,33 +18,9 @@ mask, and a per-object catalogue.
   ```bash
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   ```
-- **cfitsio** development headers (required by the `fitsio` crate).
 
-### Linux
-
-**Debian / Ubuntu**
-```bash
-sudo apt update
-sudo apt install -y build-essential pkg-config libcfitsio-dev
-```
-
-**Fedora / RHEL**
-```bash
-sudo dnf install -y gcc make pkgconfig cfitsio-devel
-```
-
-**Arch**
-```bash
-sudo pacman -S --needed base-devel cfitsio
-```
-
-### macOS
-
-```bash
-xcode-select --install          # C toolchain
-brew install cfitsio rustup-init
-rustup-init -y
-```
+No C libraries are needed: FITS files are read with the pure-Rust
+[`fitsio-pure`](https://crates.io/crates/fitsio-pure) crate.
 
 ### Build
 

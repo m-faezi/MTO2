@@ -14,7 +14,7 @@ name = "mto2"
 path = "src/main.rs"
 
 [dependencies]
-fitsio = "0.21"
+fitsio-pure = "0.29.0"
 
 [profile.release]
 opt-level = 3
