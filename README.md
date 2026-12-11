@@ -107,27 +107,6 @@ Everything is written to `results/<out-dir or run_<timestamp>>/`:
 
 ---
 
-## Project layout
-
-```
-MTO2/
-├── Cargo.toml
-├── src/
-│   ├── main.rs                # CLI + pipeline orchestration
-│   ├── lib.rs                 # public module exports
-│   ├── maxtree.rs             # max-tree construction + attributes
-│   ├── background.rs          # flat-tile background estimator
-│   ├── morph_background.rs    # morphological fallback estimator
-│   ├── statistical_tests.rs   # significance detection + move_up
-│   ├── refined.rs             # refined segmentation
-│   ├── segment.rs             # segmentation from contracted tree
-│   ├── output.rs              # FITS maps + parameters.csv
-│   └── plot.rs                # SVG log-log diagnostic plot
-
-```
-
----
-
 ## Citation
 
 If you use MTO2 in your research, please cite the following paper:
