@@ -262,22 +262,26 @@ pub fn estimate_morphological_background(
     };
     let mean_area_keep = mean_area[keep_label];
 
-    // --- keep large background nodes; others inherit from parent ---
+    // --- keep large background nodes ---
+    // NOTE: fixed — the previous code had a second unconditional `if` that
+    // discarded the cluster label entirely. A node is kept only if it is in
+    // the background cluster AND large enough.
     let mut keep_node = vec![false; n];
     for id in 0..n {
         if labels[id] == keep_label && (tree.area[id] as f64) >= mean_area_keep {
             keep_node[id] = true;
         }
-        if (tree.area[id] as f64) >= mean_area_keep {
-            keep_node[id] = true;
-        }
     }
 
+    // --- assign a background level per node ---
     let mut node_value = vec![f32::NAN; n];
     for id in 0..n {
         if keep_node[id] { node_value[id] = tree.level[id]; }
     }
-    for &nd in tree.order.iter().rev() {
+    // The max-tree parent always has a LOWER-OR-EQUAL level, and `order` is
+    // sorted ascending by level, so parents appear EARLIER in `order`.
+    // Forward iteration therefore resolves every parent before its children.
+    for &nd in tree.order.iter() {
         let id = nd as usize;
         if id == root { continue; }
         if node_value[id].is_nan() {
@@ -332,3 +336,28 @@ fn image_soft_bias(img: &[f32]) -> f64 {
         .fold(f64::INFINITY, |a, b| a.min(b as f64));
     if mn.is_finite() && mn < 0.0 { mn } else { 0.0 }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maxtree::{build_max_tree, compute_attributes, Connectivity};
+
+    #[test]
+    fn morph_bg_recovers_flat_background() {
+        // 64x64 background at 100 with a bright 10x10 blob in the middle.
+        let (w, h) = (64usize, 64usize);
+        let mut img = vec![100.0f32; w * h];
+        for y in 20..30 {
+            for x in 20..30 {
+                img[y * w + x] = 5000.0;
+            }
+        }
+        let mut tree = build_max_tree(&img, w, h, Connectivity::Four);
+        compute_attributes(&mut tree, &img);
+        let bg = estimate_morphological_background(&img, &tree, 1e-6);
+        assert!((bg.mean - 100.0).abs() < 5.0, "mean={}", bg.mean);
+        assert!(bg.var.is_finite() && bg.var >= 0.0, "var={}", bg.var);
+        assert!(bg.gain.is_finite());
+    }
+}
+

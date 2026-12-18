@@ -7,7 +7,7 @@ use mto2::output;
 use mto2::plot::{LogLogPlot, Point};
 use mto2::refined::build_segmentation_refined;
 use mto2::segment::write_segmentation_svg;
-use mto2::statistical_tests::{detect, move_up};
+use mto2::statistical_tests::{detect, move_up, Background};
 use std::{collections::HashMap, env, error::Error, process, time::Instant};
 
 fn read_fits(path: &str, hdu_index: usize) -> Result<(Vec<f32>, usize, usize), Box<dyn Error>> {
@@ -89,9 +89,7 @@ fn gaussian_blur(img: &[f32], width: usize, height: usize, sigma: f64) -> Vec<f3
 }
 
 /// Grow a boolean mask by `r` pixels in each axis (square structuring
-/// element) in O(n) using running prefix counts. Used so that background
-/// tiles stay clear of invalid pixels *and* of the area the blur smeared them
-/// into.
+/// element) in O(n) using running prefix counts.
 fn dilate_mask(mask: &[bool], width: usize, height: usize, r: usize) -> Vec<bool> {
     if r == 0 || !mask.iter().any(|&m| m) {
         return mask.to_vec();
@@ -145,10 +143,11 @@ fn print_stats(label: &str, img: &[f32]) {
 fn main() {
     const USAGE: &str = "usage: mto2 <image.fits> [--hdu 0] [--conn 4|8] \
 [--s-sigma 2.0] [--alpha 1e-6] [--rejection-rate 0.05] \
-[--move-factor 0.0] [--area-ratio 0.90] [--out-dir DIR]";
-    const KNOWN: [&str; 8] = [
+[--move-factor 0.0] [--area-ratio 0.90] [--bg-mode const|morph] \
+[--clamp-neg] [--out-dir DIR]";
+    const KNOWN: [&str; 10] = [
         "hdu", "conn", "s-sigma", "alpha", "rejection-rate",
-        "move-factor", "area-ratio", "out-dir",
+        "move-factor", "area-ratio", "out-dir", "bg-mode", "clamp-neg",
     ];
 
     let mut positional: Vec<String> = Vec::new();
@@ -159,7 +158,17 @@ fn main() {
             let (key, val) = match rest.split_once('=') {
                 Some((k, v)) => (k.to_string(), v.to_string()),
                 None => match it.next() {
-                    Some(v) => (rest.to_string(), v),
+                    Some(v) if !v.starts_with("--") && rest != "clamp-neg" => {
+                        (rest.to_string(), v)
+                    }
+                    Some(v) => {
+                        if rest == "clamp-neg" {
+                            (rest.to_string(), "true".to_string())
+                        } else {
+                            (rest.to_string(), v)
+                        }
+                    }
+                    None if rest == "clamp-neg" => (rest.to_string(), "true".to_string()),
                     None => {
                         eprintln!("missing value for --{rest}\n{USAGE}");
                         process::exit(1);
@@ -190,6 +199,17 @@ fn main() {
             None => default,
         }
     }
+    fn bool_flag(flags: &HashMap<String, String>, key: &str) -> bool {
+        match flags.get(key).map(String::as_str) {
+            None => false,
+            Some("true" | "1" | "yes" | "on") => true,
+            Some("false" | "0" | "no" | "off") => false,
+            Some(other) => {
+                eprintln!("bad value for --{key}: {other} (expected true/false)");
+                process::exit(1)
+            }
+        }
+    }
 
     let hdu_index: usize = flag(&flags, "hdu", 0);
     let conn = match flags.get("conn").map(String::as_str) {
@@ -205,11 +225,17 @@ fn main() {
     let rejection_rate: f64 = flag(&flags, "rejection-rate", 0.05);
     let move_factor: f64 = flag(&flags, "move-factor", 0.0);
     let area_ratio: f64 = flag(&flags, "area-ratio", 0.90);
+    let bg_mode: String = flags.get("bg-mode").cloned().unwrap_or_else(|| "const".into());
+    if !matches!(bg_mode.as_str(), "const" | "morph") {
+        eprintln!("bad value for --bg-mode: {bg_mode} (expected const|morph)");
+        process::exit(1);
+    }
+    let clamp_neg = bool_flag(&flags, "clamp-neg");
     let out_dir: Option<String> = flags.get("out-dir").cloned();
     println!(
         "params: hdu={hdu_index} conn={conn:?} s_sigma={s_sigma} alpha={alpha:e} \
          rejection_rate={rejection_rate} move_factor={move_factor} area_ratio={area_ratio} \
-         out_dir={}",
+         bg_mode={bg_mode} clamp_neg={clamp_neg} out_dir={}",
         out_dir.as_deref().unwrap_or("<timestamp>")
     );
 
@@ -222,6 +248,8 @@ fn main() {
         rejection_rate,
         move_factor,
         area_ratio,
+        &bg_mode,
+        clamp_neg,
         out_dir.as_deref(),
     ) {
         eprintln!("error: {e}");
@@ -239,6 +267,8 @@ fn run(
     rejection_rate: f64,
     move_factor: f64,
     area_ratio: f64,
+    bg_mode: &str,
+    clamp_neg: bool,
     out_dir: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
     let t0 = Instant::now();
@@ -281,11 +311,9 @@ fn run(
         println!("replaced {replaced} non-finite pixels with image minimum");
     }
 
-    // Match Python `image_value_check`: np.maximum(image, 0).
-    // Done BEFORE the blur, like Python. Set CLAMP_NEGATIVES to false if your
-    // Python run keeps negative values (image_value_check_2).
-    const CLAMP_NEGATIVES: bool = true;
-    if CLAMP_NEGATIVES {
+    // Optional: clamp negatives to 0 before smoothing (matches Python
+    // `image_value_check`). Default: preserve negatives.
+    if clamp_neg {
         let mut clamped = 0usize;
         for v in img.iter_mut() {
             if *v < 0.0 {
@@ -294,10 +322,11 @@ fn run(
             }
         }
         if clamped > 0 {
-            println!("clamped {clamped} negative pixels to 0");
+            println!("clamped {clamped} negative pixels to 0 (--clamp-neg)");
         }
+    } else {
+        println!("negative pixels preserved (use --clamp-neg to clamp to 0)");
     }
-
     print_stats("raw", &img);
 
     // Unsmoothed, unreduced image for the flux column of parameters.csv.
@@ -327,31 +356,50 @@ fn run(
         tree
     };
 
-    // ---- 2. Constant background FIRST (matches mto2.py), then the tree ----
-    // Mask grown by the blur radius so tiles also avoid blur-smeared fill.
+    // ---- 2. Background selection ----
     let blur_radius = if s_sigma > 0.0 { gaussian_kernel(s_sigma).len() / 2 } else { 0 };
     let bad_mask: Option<Vec<bool>> =
         bad_raw.map(|m| dilate_mask(&m, width, height, blur_radius));
 
-    let t_bg = Instant::now();
-    let const_bg = estimate_background(
-        &img,
-        width,
-        height,
-        rejection_rate,
-        alpha,
-        bad_mask.as_deref(),
-    )
-    .filter(|b| {
-        b.mean.is_finite()
-            && b.var.is_finite()
-            && b.gain.is_finite()
-            && b.var > 0.0
-            && b.gain != 0.0
-    });
+    let morph_estimate = |img: &[f32], tree: &mto2::maxtree::MaxTree| -> Background {
+        let t_mb = Instant::now();
+        let bg = morph_background::estimate_morphological_background(img, tree, alpha);
+        println!(
+            "morphological background in {:.2?}: mean={:.3e} sigma={:.3e} gain={:.3e}",
+            t_mb.elapsed(),
+            bg.mean,
+            bg.var.sqrt(),
+            bg.gain
+        );
+        bg
+    };
 
-    let (tree, bg) = match const_bg {
-        Some(bg) => {
+    let (tree, bg) = match bg_mode {
+        "morph" => {
+            println!("forcing morphological background (--bg-mode morph)");
+            let tree = build(&img);
+            let bg = morph_estimate(&img, &tree);
+            (tree, bg)
+        }
+        "const" => {
+            // Constant path only; fail loudly if it cannot estimate a background.
+            let t_bg = Instant::now();
+            let bg = estimate_background(
+                &img,
+                width,
+                height,
+                rejection_rate,
+                alpha,
+                bad_mask.as_deref(),
+            )
+            .filter(|b| {
+                b.mean.is_finite()
+                    && b.var.is_finite()
+                    && b.gain.is_finite()
+                    && b.var > 0.0
+                    && b.gain != 0.0
+            })
+            .ok_or("constant background failed (no flat tiles); rerun with --bg-mode morph")?;
             println!(
                 "constant background estimated in {:.2?}: mean={:.3e} sigma={:.3e} gain={:.3e}",
                 t_bg.elapsed(),
@@ -359,10 +407,7 @@ fn run(
                 bg.var.sqrt(),
                 bg.gain
             );
-            // Reduce: subtract the background so the tree is built on the
-            // reduced image (Python `smooth_reduced_image`).
-            // NOTE: if `detect` also subtracts `bg.mean` internally, set
-            // `bg.mean = 0.0` here to avoid subtracting twice.
+            // Reduce: subtract the background before building the tree.
             let m = bg.mean as f32;
             for v in img.iter_mut() {
                 *v -= m;
@@ -370,19 +415,7 @@ fn run(
             let tree = build(&img);
             (tree, bg)
         }
-        None => {
-            println!("no usable constant background; switching to morphological background");
-            // Python builds the tree on the smoothed (unreduced) image here.
-            let tree = build(&img);
-            let bg = morph_background::estimate_morphological_background(&img, &tree, alpha);
-            println!(
-                "morphological background: mean={:.3e} sigma={:.3e} gain={:.3e}",
-                bg.mean,
-                bg.var.sqrt(),
-                bg.gain
-            );
-            (tree, bg)
-        }
+        other => unreachable!("validated --bg-mode: {other}"),
     };
 
     let s = tree.stats();
