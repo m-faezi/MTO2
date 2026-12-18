@@ -143,7 +143,7 @@ fn print_stats(label: &str, img: &[f32]) {
 fn main() {
     const USAGE: &str = "usage: mto2 <image.fits> [--hdu 0] [--conn 4|8] \
 [--s-sigma 2.0] [--alpha 1e-6] [--rejection-rate 0.05] \
-[--move-factor 0.0] [--area-ratio 0.90] [--bg-mode const|morph] \
+[--move-factor 0.0] [--area-ratio 0.90] [--bg-mode morph|const] \
 [--clamp-neg] [--out-dir DIR]";
     const KNOWN: [&str; 10] = [
         "hdu", "conn", "s-sigma", "alpha", "rejection-rate",
@@ -225,9 +225,10 @@ fn main() {
     let rejection_rate: f64 = flag(&flags, "rejection-rate", 0.05);
     let move_factor: f64 = flag(&flags, "move-factor", 0.0);
     let area_ratio: f64 = flag(&flags, "area-ratio", 0.90);
-    let bg_mode: String = flags.get("bg-mode").cloned().unwrap_or_else(|| "const".into());
+    // Default is now morphological.
+    let bg_mode: String = flags.get("bg-mode").cloned().unwrap_or_else(|| "morph".into());
     if !matches!(bg_mode.as_str(), "const" | "morph") {
-        eprintln!("bad value for --bg-mode: {bg_mode} (expected const|morph)");
+        eprintln!("bad value for --bg-mode: {bg_mode} (expected morph|const)");
         process::exit(1);
     }
     let clamp_neg = bool_flag(&flags, "clamp-neg");
@@ -374,17 +375,23 @@ fn run(
         bg
     };
 
+    // Track which estimator actually ran so the log is unambiguous.
+    let estimator_used: &str;
+
     let (tree, bg) = match bg_mode {
         "morph" => {
-            println!("forcing morphological background (--bg-mode morph)");
+            println!("morphological background (--bg-mode morph)");
             let tree = build(&img);
             let bg = morph_estimate(&img, &tree);
+            estimator_used = "morph";
             (tree, bg)
         }
         "const" => {
-            // Constant path only; fail loudly if it cannot estimate a background.
+            // Constant path first; if it fails (no flat tiles), silently switch
+            // to the morphological estimator on the same image. Only ONE tree
+            // is ever built.
             let t_bg = Instant::now();
-            let bg = estimate_background(
+            let const_bg = estimate_background(
                 &img,
                 width,
                 height,
@@ -398,22 +405,38 @@ fn run(
                     && b.gain.is_finite()
                     && b.var > 0.0
                     && b.gain != 0.0
-            })
-            .ok_or("constant background failed (no flat tiles); rerun with --bg-mode morph")?;
-            println!(
-                "constant background estimated in {:.2?}: mean={:.3e} sigma={:.3e} gain={:.3e}",
-                t_bg.elapsed(),
-                bg.mean,
-                bg.var.sqrt(),
-                bg.gain
-            );
-            // Reduce: subtract the background before building the tree.
-            let m = bg.mean as f32;
-            for v in img.iter_mut() {
-                *v -= m;
+            });
+
+            match const_bg {
+                Some(bg) => {
+                    println!(
+                        "constant background estimated in {:.2?}: mean={:.3e} sigma={:.3e} gain={:.3e}",
+                        t_bg.elapsed(),
+                        bg.mean,
+                        bg.var.sqrt(),
+                        bg.gain
+                    );
+                    // Reduce: subtract the background before building the tree.
+                    let m = bg.mean as f32;
+                    for v in img.iter_mut() {
+                        *v -= m;
+                    }
+                    let tree = build(&img);
+                    estimator_used = "const";
+                    (tree, bg)
+                }
+                None => {
+                    println!(
+                        "constant background failed (no flat tiles after {:.2?}); \
+                         falling back to morphological background",
+                        t_bg.elapsed()
+                    );
+                    let tree = build(&img);
+                    let bg = morph_estimate(&img, &tree);
+                    estimator_used = "morph (fallback)";
+                    (tree, bg)
+                }
             }
-            let tree = build(&img);
-            (tree, bg)
         }
         other => unreachable!("validated --bg-mode: {other}"),
     };
@@ -421,7 +444,7 @@ fn run(
     let s = tree.stats();
     let root = tree.root();
     println!(
-        "pixels={} nodes={} leaves={} max_depth={}",
+        "estimator: {estimator_used} | pixels={} nodes={} leaves={} max_depth={}",
         width * height,
         s.nodes,
         s.leaves,
